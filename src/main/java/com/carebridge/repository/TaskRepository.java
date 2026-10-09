@@ -550,12 +550,51 @@ public class TaskRepository {
                     );
 
 
+        } else if ("GENERAL".equalsIgnoreCase(taskType)
+                || "OTHER".equalsIgnoreCase(taskType)
+                || taskType == null
+                || taskType.isBlank()) {
+
+            // General-purpose tasks do not have subtype-specific fields.
+            // Older database rows may use OTHER; newer website forms use GENERAL.
+            final String storedType =
+                    taskType == null || taskType.isBlank()
+                            ? "GENERAL"
+                            : taskType.toUpperCase();
+
+            task = new Task(
+                    taskId,
+                    title,
+                    description,
+                    date,
+                    time,
+                    priority
+            ) {
+                @Override
+                public String getTaskType() {
+                    return storedType;
+                }
+            };
+
         } else {
 
-            throw new RuntimeException(
-                    "Unknown task type: "
-                            + taskType
-            );
+            // Unknown values are still displayed as general tasks instead of
+            // crashing the notification scheduler while reading all tasks.
+            final String storedType = taskType.toUpperCase();
+
+            task = new Task(
+                    taskId,
+                    title,
+                    description,
+                    date,
+                    time,
+                    priority
+            ) {
+                @Override
+                public String getTaskType() {
+                    return storedType;
+                }
+            };
         }
 
 

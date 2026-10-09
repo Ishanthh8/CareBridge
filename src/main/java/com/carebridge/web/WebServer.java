@@ -35,6 +35,7 @@ import com.carebridge.service.PatientService;
 import com.carebridge.service.TaskAssignmentService;
 import com.carebridge.service.TaskSearchService;
 import com.carebridge.service.TimelineService;
+import com.carebridge.service.NotificationScheduler;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -105,6 +106,8 @@ public class WebServer {
     private static final FamilyAccessService familyAccessService =
             new FamilyAccessService();
 
+    private static NotificationScheduler notificationScheduler;
+
     private static final List<Caregiver> caregivers =
             new ArrayList<>();
 
@@ -149,8 +152,24 @@ public class WebServer {
         server.createContext("/timeline", WebServer::handleTimeline);
         server.createContext("/audit", WebServer::handleAudit);
         server.createContext("/manage", WebServer::handleManage);
+        server.createContext("/api/notifications", WebServer::handleNotifications);
 
         server.setExecutor(null);
+
+        notificationScheduler =
+                new NotificationScheduler();
+
+        notificationScheduler.start();
+
+        Runtime.getRuntime().addShutdownHook(
+                new Thread(() -> {
+                    if (notificationScheduler != null) {
+                        notificationScheduler.stop();
+                    }
+                    server.stop(0);
+                })
+        );
+
         server.start();
 
         System.out.println("======================================");
@@ -206,165 +225,130 @@ public class WebServer {
             HttpExchange exchange
     ) throws IOException {
 
-        if ("GET".equalsIgnoreCase(
-                exchange.getRequestMethod()
-        )) {
-
+        if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
             String html =
                     "<div class='hero'>" +
                             "<span class='badge'>SECURE ACCESS</span>" +
                             "<h1>CareBridge Login</h1>" +
                             "<p>Access your patient care dashboard.</p>" +
                             "</div>" +
-
                             "<div class='card login-card'>" +
                             "<h2>Sign In</h2>" +
-
                             "<form method='post' action='/login' class='login-form'>" +
-
-                            "<label>Role</label>" +
-
-                            "<select name='role' required>" +
+                            "<label for='role'>Role</label>" +
+                            "<select id='role' name='role' required>" +
                             "<option value=''>Select Role</option>" +
                             "<option value='PATIENT'>Patient</option>" +
                             "<option value='CAREGIVER'>Caregiver</option>" +
                             "<option value='FAMILY'>Family Member</option>" +
                             "</select>" +
-
-                            "<label>Patient ID</label>" +
-
-                            "<input type='number' name='patientId' value='1' min='1' required>" +
-
-                            "<label>PIN</label>" +
-
-                            "<input type='password' name='pin' value='1234' required>" +
-
+                            "<label id='accountIdLabel' for='accountId'>Account ID</label>" +
+                            "<input id='accountId' type='number' name='accountId' min='1' required>" +
+                            "<label for='pin'>PIN</label>" +
+                            "<input id='pin' type='password' name='pin' value='1234' required>" +
                             "<button class='button' type='submit'>Login</button>" +
-
                             "</form>" +
-
-                            "<div class='demo-note'>" +
-                            "<strong>Demo Login</strong><br>" +
-                            "Use PIN 1234 with a valid patient ID." +
+                            "<div class='demo-note'><strong>Demo Login</strong><br>" +
+                            "Use PIN 1234 with a valid ID for the selected role.</div>" +
                             "</div>" +
+                            "<script>" +
+                            "document.addEventListener('DOMContentLoaded',function(){" +
+                            "const role=document.getElementById('role');" +
+                            "const label=document.getElementById('accountIdLabel');" +
+                            "function updateLabel(){const r=role.value;" +
+                            "label.textContent=r==='PATIENT'?'Patient ID':r==='CAREGIVER'?'Caregiver ID':r==='FAMILY'?'Family Member ID':'Account ID';}" +
+                            "role.addEventListener('change',updateLabel);updateLabel();" +
+                            "});" +
+                            "</script>";
 
-                            "</div>";
-
-            sendHtml(
-                    exchange,
-                    page(
-                            "Login",
-                            html,
-                            null
-                    )
-            );
-
+            sendHtml(exchange, page("Login", html, null));
             return;
         }
 
-        Map<String, String> form =
-                parseForm(exchange);
+        Map<String, String> form = parseForm(exchange);
+        String role = form.getOrDefault("role", "").trim().toUpperCase();
+        int accountId = parseInt(form.get("accountId"), -1);
+        String pin = form.getOrDefault("pin", "");
 
-        String role =
-                form.getOrDefault(
-                        "role",
-                        ""
-                ).toUpperCase();
-
-        int patientId =
-                parseInt(
-                        form.get("patientId"),
-                        -1
-                );
-
-        String pin =
-                form.getOrDefault(
-                        "pin",
-                        ""
-                );
-
-        if (
-                patientId <= 0 ||
-                        !"1234".equals(pin) ||
-                        !(
-                                role.equals("PATIENT") ||
-                                        role.equals("CAREGIVER") ||
-                                        role.equals("FAMILY")
-                        )
-        ) {
-
-            sendHtml(
-                    exchange,
-                    page(
-                            "Login Failed",
-
-                            "<div class='card'>" +
-                                    "<h2>Login Failed</h2>" +
-                                    "<p>Invalid role, patient ID or PIN.</p>" +
-                                    "<a class='button' href='/login'>Try Again</a>" +
-                                    "</div>",
-
-                            null
-                    )
-            );
-
+        if (accountId <= 0 || !"1234".equals(pin) ||
+                !(role.equals("PATIENT") || role.equals("CAREGIVER") || role.equals("FAMILY"))) {
+            sendHtml(exchange, page("Login Failed",
+                    "<div class='card'><h2>Login Failed</h2><p>Enter a valid ID for the selected role and the demo PIN 1234.</p><a class='button' href='/login'>Try Again</a></div>", null));
             return;
         }
 
-        Patient patient =
-                patientRepository.findById(
-                        patientId
-                );
+        int patientId = -1;
+        String errorTitle = "Account Not Found";
+        String errorMessage = "No account exists with ID " + accountId + " for the selected role.";
 
-        if (patient == null) {
+        if ("PATIENT".equals(role)) {
+            Patient patient = patientRepository.findById(accountId);
+            if (patient != null) patientId = patient.getId();
+            errorTitle = "Patient Not Found";
+            errorMessage = "No patient exists with ID " + accountId + ".";
+        } else if ("CAREGIVER".equals(role)) {
+            Caregiver caregiver = caregiverRepository.findById(accountId);
+            if (caregiver == null) {
+                caregiver = findCaregiver(accountId);
+            }
+            if (caregiver != null) {
+                // Use a patient assigned to this caregiver as the dashboard context.
+                for (Patient candidate : safePatients()) {
+                    try {
+                        Caregiver assigned = patientService.getAssignedCaregiver(candidate);
+                        if (assigned != null && assigned.getId() == accountId) {
+                            patientId = candidate.getId();
+                            break;
+                        }
+                    } catch (Exception ignored) { }
+                }
+                if (patientId < 0) {
+                    errorTitle = "No Patient Assigned";
+                    errorMessage = "Caregiver ID " + accountId + " exists, but no patient is assigned to this caregiver yet. Assign a caregiver to a patient in Management first.";
+                }
+            } else {
+                errorTitle = "Caregiver Not Found";
+                errorMessage = "No caregiver exists with ID " + accountId + ".";
+            }
+        } else {
+            FamilyMember member = familyMemberRepository.findById(accountId);
+            if (member == null) {
+                member = findFamilyMember(accountId);
+            }
+            if (member != null) {
+                String sql = "SELECT patient_id FROM patient_family_members WHERE family_member_id = ? ORDER BY patient_id LIMIT 1";
+                try (Connection connection = DatabaseConnection.getConnection();
+                     PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setInt(1, accountId);
+                    try (ResultSet rs = statement.executeQuery()) {
+                        if (rs.next()) patientId = rs.getInt("patient_id");
+                    }
+                } catch (Exception ignored) { }
+                if (patientId < 0) {
+                    errorTitle = "Family Member Not Linked";
+                    errorMessage = "Family Member ID " + accountId + " exists, but is not linked to a patient. Link this family member to a patient in CareBridge Management first.";
+                }
+            } else {
+                errorTitle = "Family Member Not Found";
+                errorMessage = "No family member exists with ID " + accountId + ".";
+            }
+        }
 
-            sendHtml(
-                    exchange,
-                    page(
-                            "Patient Not Found",
-
-                            "<div class='card'>" +
-                                    "<h2>Patient Not Found</h2>" +
-                                    "<p>No patient exists with ID " +
-                                    patientId +
-                                    ".</p>" +
-                                    "<a class='button' href='/login'>Try Again</a>" +
-                                    "</div>",
-
-                            null
-                    )
-            );
-
+        if (patientId <= 0 || patientRepository.findById(patientId) == null) {
+            String body = "<div class='card'><h2>" + safe(errorTitle) + "</h2><p>" +
+                    safe(errorMessage) + "</p><a class='button' href='/login'>Try Again</a></div>";
+            sendHtml(exchange, page(errorTitle, body, null));
             return;
         }
 
-        String sessionId =
-                UUID.randomUUID().toString();
-
+        String sessionId = UUID.randomUUID().toString();
         sessions.add(sessionId);
+        sessionRoles.put(sessionId, role);
+        sessionPatientIds.put(sessionId, patientId);
 
-        sessionRoles.put(
-                sessionId,
-                role
-        );
-
-        sessionPatientIds.put(
-                sessionId,
-                patientId
-        );
-
-        exchange.getResponseHeaders()
-                .add(
-                        "Set-Cookie",
-                        "CAREBRIDGE_SESSION=" +
-                                sessionId +
-                                "; Path=/; HttpOnly"
-                );
-
-        redirect(
-                exchange,
-                "/"
-        );
+        exchange.getResponseHeaders().add("Set-Cookie",
+                "CAREBRIDGE_SESSION=" + sessionId + "; Path=/; HttpOnly; SameSite=Lax");
+        redirect(exchange, "/");
     }
 
     private static void handleLogout(
@@ -510,6 +494,105 @@ public class WebServer {
         );
 
         return false;
+    }
+
+    private static void handleNotifications(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            exchange.getResponseHeaders().set("Allow", "GET");
+            sendJson(exchange, 405, "{\"error\":\"Method not allowed\"}");
+            return;
+        }
+
+        String role = getCurrentRole(exchange);
+        int patientId = getCurrentPatientId(exchange);
+        if (role == null || patientId <= 0) {
+            sendJson(exchange, 401, "{\"error\":\"Login required\"}");
+            return;
+        }
+
+        String sql;
+        if ("CAREGIVER".equalsIgnoreCase(role)) {
+            // Caregiver sessions use an assigned patient as their dashboard context.
+            // Scope results to the caregiver assigned to that patient.
+            sql = "SELECT DISTINCT n.notification_id, n.message, n.created_at " +
+                    "FROM notifications n " +
+                    "JOIN tasks t ON n.task_id = t.task_id " +
+                    "JOIN patient_care_plans pcp ON t.care_plan_id = pcp.care_plan_id " +
+                    "JOIN patients p ON pcp.patient_id = p.patient_id " +
+                    "WHERE n.recipient_role = 'CAREGIVER' " +
+                    "AND p.caregiver_id = (SELECT p2.caregiver_id FROM patients p2 WHERE p2.patient_id = ?) " +
+                    "ORDER BY n.created_at DESC LIMIT 30";
+        } else {
+            sql = "SELECT n.notification_id, n.message, n.created_at " +
+                    "FROM notifications n " +
+                    "JOIN tasks t ON n.task_id = t.task_id " +
+                    "JOIN patient_care_plans pcp ON t.care_plan_id = pcp.care_plan_id " +
+                    "WHERE n.recipient_role = 'PATIENT' AND pcp.patient_id = ? " +
+                    "ORDER BY n.created_at DESC LIMIT 30";
+        }
+
+        StringBuilder json = new StringBuilder("{\"notifications\":[");
+        boolean first = true;
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, patientId);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    if (!first) json.append(',');
+                    first = false;
+                    json.append("{\"id\":").append(rs.getInt("notification_id"))
+                            .append(",\"message\":\"").append(jsonEscape(rs.getString("message")))
+                            .append("\",\"createdAt\":\"")
+                            .append(jsonEscape(String.valueOf(rs.getTimestamp("created_at"))))
+                            .append("\"}");
+                }
+            }
+            json.append("]}");
+            sendJson(exchange, 200, json.toString());
+        } catch (SQLException e) {
+            System.err.println("Could not load notifications: " + e.getMessage());
+            sendJson(exchange, 500, "{\"error\":\"Could not load notifications\"}");
+        }
+    }
+
+    private static String jsonEscape(String value) {
+        if (value == null) return "";
+        return value.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\b", "\\b")
+                .replace("\f", "\\f")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\t", "\\t");
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream output = exchange.getResponseBody()) {
+            output.write(bytes);
+        }
+    }
+
+    private static String desktopNotificationScript() {
+        return "<script>(function(){" +
+                "if(!('Notification' in window))return;" +
+                "const shown=new Set();let initialized=false;let permissionAsked=false;" +
+                "async function poll(){try{" +
+                "const response=await fetch('/api/notifications',{cache:'no-store',credentials:'same-origin'});" +
+                "if(!response.ok)return;const data=await response.json();" +
+                "if(!Array.isArray(data.notifications))return;" +
+                "if(!initialized){data.notifications.forEach(function(item){shown.add(String(item.id));});initialized=true;return;}" +
+                "for(const item of data.notifications){const id=String(item.id);if(shown.has(id))continue;shown.add(id);" +
+                "if(Notification.permission==='granted'){new Notification('CareBridge',{body:item.message,tag:'carebridge-'+id});}}" +
+                "}catch(error){console.debug('CareBridge notification polling failed',error);}}" +
+                "function askPermission(){if(permissionAsked)return;permissionAsked=true;" +
+                "if(Notification.permission==='default'){Notification.requestPermission().then(function(){poll();});}}" +
+                "window.addEventListener('click',askPermission,{once:true});" +
+                "window.addEventListener('keydown',askPermission,{once:true});" +
+                "poll();window.setInterval(poll,10000);})();</script>";
     }
 
     private static void handleHome(
@@ -2305,8 +2388,17 @@ public class WebServer {
     }
 
     private static void handleManage(HttpExchange exchange) throws IOException {
-        if (getCurrentRole(exchange) == null) {
+        String role = getCurrentRole(exchange);
+        if (role == null) {
             redirect(exchange, "/login");
+            return;
+        }
+        if (!"CAREGIVER".equalsIgnoreCase(role)) {
+            sendHtml(exchange, page(
+                    "Access Denied",
+                    "<div class='card'><h2>Access Denied</h2><p>Management is available only to caregivers.</p><a class='button' href='/'>Back to Dashboard</a></div>",
+                    role
+            ));
             return;
         }
 
@@ -2357,6 +2449,7 @@ public class WebServer {
                 field("Patient ID", "patientId", "number", "") +
                 field("Name", "name", "text", "") +
                 field("Email", "email", "email", "") +
+                field("Phone", "phone", "text", "") +
                 field("Date of Birth", "dateOfBirth", "date", "") +
                 field("Emergency Contact", "emergencyContact", "text", "") +
                 "</div><label>Caregiver</label><select name='caregiverId'><option value='-1'>No caregiver</option>" +
@@ -2488,6 +2581,7 @@ public class WebServer {
         int id = parseInt(f.get("patientId"), -1);
         String dob = toDisplayDate(f.get("dateOfBirth"));
         Patient patient = new Patient(id, f.get("name"), f.get("email"), dob, f.get("emergencyContact"));
+        patient.setPhoneNumber(f.get("phone"));
         patientService.addPatient(patient);
         int caregiverId = parseInt(f.get("caregiverId"), -1);
         if (caregiverId > 0) {
@@ -3243,40 +3337,58 @@ public class WebServer {
 
         String navigation = "";
         if (!safeRole.isBlank()) {
-            navigation =
-                    "<aside class='sidebar'>" +
-                            "<div class='side-brand'>" +
-                            "<div class='logo-mark'>CB</div>" +
-                            "<div><div class='side-title'>CareBridge</div><div class='side-subtitle'>Patient Care Platform</div></div>" +
-                            "</div>" +
-                            "<div class='side-section'>MAIN</div>" +
-                            navLink("/", "Dashboard", "dashboard", activeTitle) +
-                            navLink("/patient", "Patient", "patient", activeTitle) +
-                            navLink("/tasks", "Tasks", "tasks", activeTitle) +
-                            navLink("/health", "Health", "health", activeTitle) +
-                            navLink("/alerts", "Alerts", "alerts", activeTitle) +
-                            navLink("/timeline", "Timeline", "timeline", activeTitle) +
-                            "<div class='side-section'>MANAGE</div>" +
-                            navLink("/manage", "Management", "management", activeTitle) +
-                            "<div class='side-spacer'></div>" +
-                            "<div class='side-user'>" +
-                            "<div class='avatar'>" + initials(safeRole) + "</div>" +
-                            "<div><strong>" + safe(safeRole) + "</strong><span>Signed in</span></div>" +
-                            "</div>" +
-                            "<a class='logout-link' href='/logout'><span class='nav-icon'>↪</span>Logout</a>" +
-                            "</aside>";
+            StringBuilder nav = new StringBuilder();
+            nav.append("<aside class='sidebar'>")
+                    .append("<div class='side-brand'>")
+                    .append("<div class='logo-mark'>CB</div>")
+                    .append("<div><div class='side-title'>CareBridge</div><div class='side-subtitle'>Patient Care Platform</div></div>")
+                    .append("</div>")
+                    .append("<div class='side-section'>MAIN</div>")
+                    .append(navLink("/", "Dashboard", "dashboard", activeTitle))
+                    .append(navLink("/patient", "Patient", "patient", activeTitle))
+                    .append(navLink("/tasks", "Tasks", "tasks", activeTitle))
+                    .append(navLink("/health", "Health", "health", activeTitle))
+                    .append(navLink("/alerts", "Alerts", "alerts", activeTitle))
+                    .append(navLink("/timeline", "Timeline", "timeline", activeTitle));
+
+            if ("CAREGIVER".equalsIgnoreCase(safeRole)) {
+                nav.append("<div class='side-section'>CAREGIVER</div>")
+                        .append(navLink("/audit", "Audit", "audit", activeTitle))
+                        .append(navLink("/manage", "Management", "management", activeTitle));
+            }
+
+            if ("FAMILY".equalsIgnoreCase(safeRole)) {
+                nav.append("<div class='side-section'>FAMILY</div>")
+                        .append(navLink("/family", "Family", "family", activeTitle));
+            }
+
+            nav.append("<div class='side-spacer'></div>")
+                    .append("<div class='side-user'>")
+                    .append("<div class='avatar'>").append(initials(safeRole)).append("</div>")
+                    .append("<div><strong>").append(safe(safeRole)).append("</strong><span>Signed in</span></div>")
+                    .append("</div>")
+                    .append("<a class='logout-link' href='/logout'><span class='nav-icon'>↪</span>Logout</a>")
+                    .append("</aside>");
+            navigation = nav.toString();
         }
 
         String mobileNav = "";
         if (!safeRole.isBlank()) {
-            mobileNav =
-                    "<div class='mobile-nav'>" +
-                            navLink("/", "Home", "dashboard", activeTitle) +
-                            navLink("/tasks", "Tasks", "tasks", activeTitle) +
-                            navLink("/health", "Health", "health", activeTitle) +
-                            navLink("/alerts", "Alerts", "alerts", activeTitle) +
-                            navLink("/manage", "Manage", "management", activeTitle) +
-                            "</div>";
+            StringBuilder mobile = new StringBuilder();
+            mobile.append("<div class='mobile-nav'>")
+                    .append(navLink("/", "Home", "dashboard", activeTitle))
+                    .append(navLink("/tasks", "Tasks", "tasks", activeTitle))
+                    .append(navLink("/health", "Health", "health", activeTitle))
+                    .append(navLink("/alerts", "Alerts", "alerts", activeTitle));
+
+            if ("CAREGIVER".equalsIgnoreCase(safeRole)) {
+                mobile.append(navLink("/manage", "Manage", "management", activeTitle));
+            } else if ("FAMILY".equalsIgnoreCase(safeRole)) {
+                mobile.append(navLink("/family", "Family", "family", activeTitle));
+            }
+
+            mobile.append("</div>");
+            mobileNav = mobile.toString();
         }
 
         String shellClass = safeRole.isBlank() ? "app-shell public-shell" : "app-shell";
@@ -3374,6 +3486,7 @@ public class WebServer {
                 "</div>" +
                 mobileNav +
                 "</div>" +
+                (safeRole.isBlank() ? "" : desktopNotificationScript()) +
                 "</body></html>";
     }
 
@@ -3385,7 +3498,9 @@ public class WebServer {
                         ("health".equals(icon) && activeTitle.contains("health")) ||
                         ("alerts".equals(icon) && activeTitle.contains("alert")) ||
                         ("timeline".equals(icon) && activeTitle.contains("timeline")) ||
-                        ("management".equals(icon) && activeTitle.contains("management"));
+                        ("management".equals(icon) && activeTitle.contains("management")) ||
+                        ("family".equals(icon) && activeTitle.contains("family")) ||
+                        ("audit".equals(icon) && activeTitle.contains("audit"));
 
         String symbol;
         switch (icon) {
@@ -3396,6 +3511,8 @@ public class WebServer {
             case "alerts": symbol = "⚠"; break;
             case "timeline": symbol = "◷"; break;
             case "management": symbol = "⚙"; break;
+            case "family": symbol = "♧"; break;
+            case "audit": symbol = "▤"; break;
             default: symbol = "•";
         }
 

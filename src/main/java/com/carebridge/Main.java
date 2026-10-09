@@ -207,7 +207,7 @@ public class Main {
 
             boolean shouldRemind =
                     minutesUntilDue >= 0 &&
-                            minutesUntilDue <= 30;
+                            minutesUntilDue <= 15;
 
             System.out.println(
                     "Task: " +
